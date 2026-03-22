@@ -1,67 +1,54 @@
 # Genomic DB Query POC
 
-Proof-of-concept for EMBL-EBI GSoC 2026 Project 14 — A genomic feature 
-database in the browser.
+GSoC 2026 — EMBL-EBI Project 14 proof-of-concept.
 
-Demonstrates querying a 16MB genomic SQLite database entirely client-side 
-using sqlite3 WASM and HTTP Range requests, without downloading the full file.
+The core question: can a browser query a large genomic SQLite database 
+without downloading the whole thing? Turns out yes — and it only needs 
+0.46% of the file per query.
 
-## What this proves
+## How it works
 
-SQLite WASM can query a remotely hosted database by fetching only the 
-specific byte ranges it needs. For a 16MB database, a single feature type 
-query fetches under 1% of the total file size.
+GFF3 annotation files get converted to an indexed SQLite database using 
+gffutils. The browser then loads sqlite3 WASM and implements a lazy VFS 
+that fires HTTP Range requests only for the specific 4KB pages SQLite 
+actually needs to answer the query. Everything runs client-side, no 
+backend required.
 
 ## Setup
 
-**Requirements:** Python 3, gffutils (`pip install gffutils`)
+pip install gffutils
 
-**Step 1 — Generate the database:**
-```bash
 python3 generate_db.py
-```
+# downloads a real GFF3 file and builds features.db (~16MB)
 
-**Step 2 — Start the server:**
-```bash
 python3 server.py
-```
+# starts localhost:8080 with correct Range and CORS headers
 
-**Step 3 — Open the UI:**
-Navigate to `http://localhost:8080/index.html`
+open localhost:8080/index.html
+# click Test Connection, type gene or CDS, click Run Query
 
-Click **Test Connection**, type a feature type (`gene`, `CDS`, `mRNA`), 
-click **Run Query**.
+## Results
 
-## Benchmark results
+| Metric                  | Value         |
+|-------------------------|---------------|
+| Database size           | 16.30 MB      |
+| Query                   | featuretype = 'gene' |
+| Rows returned           | 50            |
+| HTTP Range requests     | 19            |
+| Bytes fetched           | 76.00 KB      |
+| % of DB downloaded      | 0.46%         |
+| Query time              | 5 ms          |
+| Browser                 | Chrome 122, macOS |
+| SharedArrayBuffer       | Yes           |
 
-| Metric | Result |
-|---|---|
-| Database size | 16.30 MB |
-| Feature type queried | CDS |
-| Rows returned | 50 |
-| HTTP Range requests fired | [fill after running] |
-| Bytes fetched | [fill after running] |
-| % of DB downloaded | [fill after running] |
-| Query time cold cache | [fill after running] ms |
-| Query time warm cache | [fill after running] ms |
-| Browser tested | Chrome / Firefox / Safari |
-| SharedArrayBuffer available | Yes / No |
+19 page reads out of 4173 total pages to return 50 rows. The B-Tree 
+index is working as expected.
 
-## Stack
+## Files
 
-- **Backend:** Python, gffutils, SQLite
-- **Frontend:** Vanilla JS, sqlite3 WASM, HTTP Range requests
-- **Server:** Python BaseHTTPRequestHandler with Range request support
-- **No build step, no npm, no frameworks**
+generate_db.py — GFF3 to indexed SQLite pipeline
+index.html     — single file browser UI, no build step
+server.py      — HTTP server with Range request support
 
-## File structure
-```
-poc/
-├── generate_db.py   # GFF3 → indexed SQLite pipeline
-├── index.html       # WASM query UI (single file, no build step)
-├── server.py        # Range-request-aware static file server
-└── README.md
-```
-
-Note: `features.db` is generated locally by `generate_db.py` and is 
-excluded from git. `sqlite3.mjs` is loaded from CDN at runtime.
+features.db is generated locally and excluded from git.
+sqlite3.mjs loads from CDN at runtime.

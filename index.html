@@ -1,0 +1,479 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <title>Genomic DB Query POC</title>
+  <style>
+    body {
+      background: #f9f9f9;
+      color: #1a1a1a;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      max-width: 780px;
+      margin: 0 auto;
+      padding: 40px 20px;
+    }
+
+    h1 {
+      margin-bottom: 5px;
+    }
+
+    .subtitle {
+      color: gray;
+      font-size: 0.9em;
+      margin-bottom: 30px;
+    }
+
+    .controls {
+      margin-bottom: 15px;
+      display: flex;
+      gap: 10px;
+      align-items: center;
+    }
+
+    input[type="text"] {
+      padding: 8px 12px;
+      border: 1px solid #ccc;
+      border-radius: 4px;
+      flex: 1;
+      font-size: 14px;
+    }
+
+    input[type="text"].short {
+      flex: 0 0 200px;
+    }
+
+    button {
+      background: #3b7dd8;
+      color: white;
+      border: none;
+      padding: 8px 16px;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 14px;
+    }
+
+    button:disabled {
+      background: #ccc;
+      cursor: not-allowed;
+    }
+
+    .status-line {
+      font-size: 14px;
+      margin-bottom: 30px;
+    }
+
+    .status-error {
+      color: #d32f2f;
+    }
+
+    .status-success {
+      color: #2e7d32;
+    }
+
+    .banner {
+      background: #ffebee;
+      color: #d32f2f;
+      padding: 10px;
+      border-radius: 4px;
+      margin-bottom: 20px;
+      display: none;
+    }
+
+    hr {
+      border: 0;
+      border-top: 1px solid #e0e0e0;
+      margin: 30px 0;
+    }
+
+    .stats-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      margin-bottom: 10px;
+    }
+
+    .stats-header h3 {
+      margin: 0;
+    }
+
+    .stats-panel {
+      border: 1px solid #e0e0e0;
+      border-radius: 6px;
+      padding: 16px 20px;
+      font-family: monospace;
+      font-size: 14px;
+      background: white;
+      margin-bottom: 30px;
+    }
+
+    .stat-row {
+      display: flex;
+      justify-content: space-between;
+      padding: 4px 0;
+    }
+
+    .stat-label {
+      width: 260px;
+    }
+
+    .stat-value {
+      text-align: right;
+    }
+
+    .results-header {
+      margin-bottom: 10px;
+      font-weight: bold;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: white;
+    }
+
+    th,
+    td {
+      padding: 10px;
+      border: 1px solid #e0e0e0;
+      text-align: left;
+    }
+
+    th {
+      background: #3b7dd8;
+      color: white;
+    }
+
+    tr:nth-child(even) {
+      background: #f5f5f5;
+    }
+
+    .no-results {
+      color: #d32f2f;
+      padding: 10px;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div id="error-banner" class="banner"></div>
+
+  <h1>Genomic DB Query POC</h1>
+  <div class="subtitle">Querying SQLite via HTTP Range Requests</div>
+
+  <div class="controls">
+    <input type="text" id="db-url" value="http://localhost:8080/features.db" placeholder="Database URL">
+    <button id="btn-test">Test Connection</button>
+  </div>
+  <div id="status" class="status-line">Status: Loading WASM...</div>
+
+  <div class="controls" style="margin-top: 20px;">
+    <input type="text" id="query-type" class="short" value="gene" placeholder="Feature Type">
+    <button id="btn-run" disabled>Run Query</button>
+  </div>
+
+  <hr>
+
+  <div class="stats-header">
+    <h3>Query Statistics</h3>
+    <a href="#" id="reset-stats" style="color: #3b7dd8; text-decoration: none; font-size: 14px;">Reset stats</a>
+  </div>
+  <div class="stats-panel">
+    <div class="stat-row">
+      <span class="stat-label">Total HTTP Range requests</span>
+      <span class="stat-value" id="stat-requests">0</span>
+    </div>
+    <div class="stat-row">
+      <span class="stat-label">Total bytes fetched</span>
+      <span class="stat-value" id="stat-bytes">0 bytes</span>
+    </div>
+    <div class="stat-row">
+      <span class="stat-label">Database total size</span>
+      <span class="stat-value" id="stat-size">0 bytes</span>
+    </div>
+    <div class="stat-row">
+      <span class="stat-label">% of database downloaded</span>
+      <span class="stat-value" id="stat-pct">0.00%</span>
+    </div>
+    <div class="stat-row">
+      <span class="stat-label">Query time</span>
+      <span class="stat-value" id="stat-time">0 ms</span>
+    </div>
+  </div>
+
+  <div id="results-area"></div>
+
+  <script type="module">
+    import sqlite3InitModule from 'https://cdn.jsdelivr.net/npm/@sqlite.org/sqlite-wasm@3.46.1-build3/sqlite-wasm/jswasm/sqlite3.mjs';
+
+    let sqlite3;
+    let dbInstance = null;
+    let dbSize = 0;
+    let isConnected = false;
+
+    let stats = {
+      requests: 0,
+      bytesFetched: 0,
+      queryTimeMs: 0
+    };
+
+    const els = {
+      banner: document.getElementById('error-banner'),
+      url: document.getElementById('db-url'),
+      btnTest: document.getElementById('btn-test'),
+      status: document.getElementById('status'),
+      queryType: document.getElementById('query-type'),
+      btnRun: document.getElementById('btn-run'),
+      reset: document.getElementById('reset-stats'),
+      sReq: document.getElementById('stat-requests'),
+      sBytes: document.getElementById('stat-bytes'),
+      sSize: document.getElementById('stat-size'),
+      sPct: document.getElementById('stat-pct'),
+      sTime: document.getElementById('stat-time'),
+      results: document.getElementById('results-area')
+    };
+
+    function showError(msg, inBanner = false) {
+      if (inBanner) {
+        els.banner.textContent = msg;
+        els.banner.style.display = 'block';
+      } else {
+        els.status.innerHTML = `<span class="status-error">${msg}</span>`;
+      }
+    }
+
+    function formatBytes(bytes) {
+      if (bytes < 1024) return bytes + ' bytes';
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(2) + ' KB';
+      return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+    }
+
+    function updateStatsUI() {
+      els.sReq.textContent = stats.requests;
+      els.sBytes.textContent = formatBytes(stats.bytesFetched);
+      els.sSize.textContent = dbSize > 0 ? formatBytes(dbSize) : '0 bytes';
+
+      if (dbSize > 0) {
+        const pct = (stats.bytesFetched / dbSize * 100).toFixed(2);
+        els.sPct.textContent = `${pct}%`;
+      } else {
+        els.sPct.textContent = '0.00%';
+      }
+      els.sTime.textContent = stats.queryTimeMs + ' ms';
+    }
+
+    els.reset.addEventListener('click', (e) => {
+      e.preventDefault();
+      stats.requests = 0;
+      stats.bytesFetched = 0;
+      stats.queryTimeMs = 0;
+      updateStatsUI();
+    });
+
+
+    try {
+      sqlite3 = await sqlite3InitModule({
+        print: console.log,
+        printErr: console.error,
+      });
+      console.log('WASM ready');
+      els.status.textContent = "Status: WASM Loaded. Ready to connect.";
+      els.btnRun.disabled = false;
+
+      const myIoMethods = new sqlite3.capi.sqlite3_io_methods();
+      const myVfs = new sqlite3.capi.sqlite3_vfs();
+
+      myIoMethods.$iVersion = 1;
+      myVfs.$iVersion = 1;
+      myVfs.$szOsFile = sqlite3.capi.sqlite3_file.structInfo.sizeof;
+      myVfs.$mxPathname = 1024;
+
+      const pageCache = new Map();
+      const PAGE_SIZE = 4096;
+
+      sqlite3.vfs.installVfs({
+        io: {
+          struct: myIoMethods,
+          methods: {
+            xFileSize: function (fileId, pSizeOut) {
+              sqlite3.wasm.poke(pSizeOut, BigInt(dbSize), 'i64');
+              return sqlite3.capi.SQLITE_OK;
+            },
+            xClose: function (fileId) { return sqlite3.capi.SQLITE_OK; },
+            xDeviceCharacteristics: function () { return 0; },
+            xFileControl: function () { return 12; }, // SQLITE_NOTFOUND
+            xLock: function (fileId, flags) { return sqlite3.capi.SQLITE_OK; },
+            xUnlock: function (fileId, flags) { return sqlite3.capi.SQLITE_OK; },
+            xCheckReservedLock: function (fileId, pResOut) {
+              sqlite3.wasm.poke(pResOut, 0, 'i32');
+              return sqlite3.capi.SQLITE_OK;
+            },
+            xSectorSize: function (fileId) { return 4096; },
+            xRead: function (fileId, pDest, n, iOffset) {
+              const offset = Number(iOffset);
+              const size = n;
+              const pageNo = Math.floor(offset / PAGE_SIZE);
+
+              if (!pageCache.has(pageNo)) {
+                const start = pageNo * PAGE_SIZE;
+                const end = start + PAGE_SIZE - 1;
+
+                const xhr = new XMLHttpRequest();
+                xhr.open("GET", els.url.value, false);
+                xhr.setRequestHeader("Range", `bytes=${start}-${end}`);
+                xhr.overrideMimeType('text/plain; charset=x-user-defined');
+                xhr.send(null);
+
+                if (xhr.status === 206 || xhr.status === 200) {
+                  const text = xhr.responseText;
+                  const arr = new Uint8Array(PAGE_SIZE);
+                  for (let i = 0; i < text.length && i < PAGE_SIZE; i++) {
+                    arr[i] = text.charCodeAt(i) & 0xFF;
+                  }
+                  pageCache.set(pageNo, arr);
+                  stats.requests++;
+                  stats.bytesFetched += text.length;
+                  updateStatsUI();
+                  console.log(`Range #${stats.requests}: bytes=${start}-${end} (${text.length} bytes)`);
+                } else {
+                  return sqlite3.capi.SQLITE_IOERR_READ;
+                }
+              }
+
+              const page = pageCache.get(pageNo);
+              const copyStart = offset % PAGE_SIZE;
+              const heap = sqlite3.wasm.heap8u();
+              heap.set(page.subarray(copyStart, copyStart + size), pDest);
+              return sqlite3.capi.SQLITE_OK;
+            }
+          }
+        },
+        vfs: {
+          struct: myVfs,
+          name: "http-vfs",
+          methods: {
+            xOpen: function (pVfs, zName, pFile, flags, pOutFlags) {
+              if (pOutFlags) sqlite3.wasm.poke(pOutFlags, sqlite3.capi.SQLITE_OPEN_READONLY, 'i32');
+              sqlite3.wasm.pokePtr(pFile, myIoMethods.pointer);
+              return sqlite3.capi.SQLITE_OK;
+            },
+            xAccess: function (pVfs, zName, flags, pResOut) {
+              const name = zName ? sqlite3.wasm.cstrToJs(zName) : "";
+              if (name.endsWith("-journal") || name.endsWith("-wal")) {
+                sqlite3.wasm.poke(pResOut, 0, 'i32');
+              } else {
+                sqlite3.wasm.poke(pResOut, 1, 'i32');
+              }
+              return sqlite3.capi.SQLITE_OK;
+            },
+            xFullPathname: function (pVfs, zName, nOut, zOut) {
+              const enc = new TextEncoder();
+              const bytes = enc.encode("genomic.db\0");
+              sqlite3.wasm.heap8u().set(bytes, zOut);
+              return sqlite3.capi.SQLITE_OK;
+            },
+            xDelete: function (pVfs, zName, syncDir) { return sqlite3.capi.SQLITE_OK; }
+          }
+        }
+      });
+
+    } catch (err) {
+      console.error("WASM initialization failed:", err);
+      showError("WASM Error: " + err.message, true);
+    }
+
+
+    async function testConnection() {
+      const dbUrl = els.url.value;
+      try {
+        const res = await fetch(dbUrl, { method: 'HEAD' });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} ${res.statusText}`);
+        }
+        dbSize = parseInt(res.headers.get('Content-Length'), 10) || 0;
+        isConnected = true;
+        els.status.innerHTML = `<span class="status-success">Status: Connected — ${formatBytes(dbSize)}</span>`;
+        updateStatsUI();
+        return true;
+      } catch (err) {
+        console.error(err);
+        isConnected = false;
+        showError(`Status: Error — ${err.message}`);
+        return false;
+      }
+    }
+
+    els.btnTest.addEventListener('click', async () => { await testConnection(); });
+
+
+    els.btnRun.addEventListener('click', async () => {
+      if (!isConnected) {
+        const ok = await testConnection();
+        if (!ok) return;
+      }
+
+      const qType = els.queryType.value;
+      els.results.innerHTML = "Querying...";
+
+      const startMs = performance.now();
+      const startReqCount = stats.requests;
+      const startBytesCount = stats.bytesFetched;
+
+      try {
+        if (dbInstance) {
+          dbInstance.close();
+        }
+
+        const parts = els.url.value.split('/');
+        const filename = parts[parts.length - 1] || "genomic.db";
+
+        dbInstance = new sqlite3.oo1.DB({
+          filename: `file:${filename}?immutable=1`,
+          vfs: "http-vfs",
+          flags: "rou"
+        });
+
+        const results = [];
+        dbInstance.exec({
+          sql: "SELECT id, seqid, start, end, featuretype FROM features WHERE featuretype = ? LIMIT 50",
+          bind: [qType],
+          rowMode: 'object',
+          callback: function (row) {
+            results.push(row);
+          }
+        });
+
+        const ms = Math.round(performance.now() - startMs);
+        stats.queryTimeMs = ms;
+        updateStatsUI();
+
+        const reqsThisQ = stats.requests - startReqCount;
+        const bytesThisQ = stats.bytesFetched - startBytesCount;
+        const pctThisQ = dbSize ? (bytesThisQ / dbSize * 100).toFixed(2) : 0;
+
+        console.log(`Query complete: ${ms}ms | ${reqsThisQ} range requests | ${bytesThisQ} bytes (${pctThisQ}% of DB)`);
+
+
+        if (results.length === 0) {
+          els.results.innerHTML = `<div class="no-results">No features found for type: ${qType}. Try: gene, CDS, mRNA</div>`;
+        } else {
+          let html = `<div class="results-header">${results.length} rows returned</div><table>`;
+          html += `<tr><th>id</th><th>seqid</th><th>start</th><th>end</th><th>featuretype</th></tr>`;
+          for (const r of results) {
+            html += `<tr><td>${r.id || ''}</td><td>${r.seqid || ''}</td><td>${r.start || ''}</td><td>${r.end || ''}</td><td>${r.featuretype || ''}</td></tr>`;
+          }
+          html += `</table>`;
+          els.results.innerHTML = html;
+        }
+
+      } catch (err) {
+        console.error(err);
+        els.results.innerHTML = `<div class="status-error">${err.message}</div>`;
+      }
+    });
+
+  </script>
+</body>
+
+</html>
